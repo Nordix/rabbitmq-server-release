@@ -1,0 +1,148 @@
+name: Release
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update
+          sudo apt-get install -y --fix-missing --no-install-recommends \
+            build-essential \
+            ca-certificates \
+            debhelper \
+            elinks \
+            erlang \
+            elixir \
+            fakeroot \
+            git \
+            libfile-fcntllock-perl \
+            mandoc \
+            nsis \
+            python3-lxml \
+            python3-markdown \
+            python3-simplejson \
+            rpm \
+            rsync \
+            tofrodos \
+            unzip \
+            xmlto \
+            xsltproc \
+            zip \
+            curl
+
+      - name: Build artifact
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          git config --global --add safe.directory '*'
+          git config --global url."https://github.com/".insteadOf git@github.com:
+          git config --global credential.helper ''
+          VERSION="${RELEASE_TAG#v}"
+          # v3.8.9-est-1 -> v3.8.9 (upstream tag), also handles v3.8.9-est
+          UPSTREAM_TAG="$(echo $RELEASE_TAG | sed 's/-est.*$//')"
+          # Nordix forks are fetched from the same release tag, e.g. v3.8.9-est-12
+          export NORDIX_RELEASE_TAG="$RELEASE_TAG"
+          export current_rmq_ref="$UPSTREAM_TAG"
+          export base_rmq_ref="$UPSTREAM_TAG"
+          curl -L -o /tmp/hex-1.0.1.ez https://repo.hex.pm/installs/1.12.0/hex-1.0.1.ez
+          printf '#!/bin/bash\nif [[ "$*" == "local.hex --force" ]]; then\n  exec /usr/bin/mix archive.install --force /tmp/hex-1.0.1.ez\nfi\nexec /usr/bin/mix "$@"\n' | sudo tee /usr/local/bin/mix > /dev/null
+          sudo chmod +x /usr/local/bin/mix
+          rm -rf deps .erlang.mk
+          make source-dist PROJECT_VERSION="$VERSION" \
+            dep_amqp10_common="git https://github.com/Nordix/rabbitmq-amqp1.0-common.git $RELEASE_TAG"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: packages
+          path: PACKAGES/*.tar.xz
+          retention-days: 1
+
+  generate-vex:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Generate CSAF VEX
+        id: generate-vex
+        continue-on-error: true
+        run: |
+          chmod +x .github/scripts/git-csaf-vex-gen-ci.sh
+          .github/scripts/git-csaf-vex-gen-ci.sh . \
+            --output-dir vex-output \
+            --per-cve \
+            --release-tag "${{ github.ref_name }}"
+
+      - name: Upload VEX artifacts
+        if: steps.generate-vex.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vex
+          path: vex-output/combined.csaf.json
+          retention-days: 1
+
+  publish:
+    runs-on: ubuntu-22.04
+    needs: [build, generate-vex]
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: packages
+          path: PACKAGES/
+
+      - name: Download VEX
+        id: download-vex
+        continue-on-error: true
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vex
+          path: vex-output/
+
+      - name: Setup JFrog CI
+        uses: jfrog/setup-jfrog-cli@5a4fbe1e30dbb570cc62d2513421c4b9bc3c9959 # v4
+        env:
+          JF_URL: ${{ secrets.ARTIFACTORY_URL }}
+          JF_ACCESS_TOKEN: ${{ secrets.ARTIFACTORY_TOKEN }}
+        with:
+          version: latest
+
+      - name: Upload to Artifactory
+        env:
+          DEST: allies-erlang/rabbitmq-server/${{ github.ref_name }}/
+        run: |
+          jf rt upload \
+            --flat=true \
+            "PACKAGES/*.tar.xz" \
+            "$DEST" \
+            --build-name="rabbitmq-server" \
+            --build-number="${{ github.run_number }}"
+
+          if [ -f "vex-output/combined.csaf.json" ]; then
+            jf rt upload \
+              --flat=true \
+              "vex-output/combined.csaf.json" \
+              "$DEST" \
+              --build-name="rabbitmq-server" \
+              --build-number="${{ github.run_number }}"
+          fi
+
+          jf rt build-publish \
+            rabbitmq-server ${{ github.run_number }}
